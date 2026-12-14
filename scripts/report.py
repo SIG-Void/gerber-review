@@ -222,9 +222,9 @@ def detail(doc, prototype, board, result, day, folder, board_number):
     for name in ITEMS:
         item = board["items"][name]
         fact = item["basis"]
-        if item.get("need"):
+        if item["score"] is None:
             fact += " " + item["need"]
-        if item["score"] is not None:
+        else:
             confirmed.append(name)
         rows.append([name, score_text(item), fact])
     if result.grade:
