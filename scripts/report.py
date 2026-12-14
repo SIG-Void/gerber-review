@@ -24,17 +24,32 @@ from docx.table import Table
 TEMPLATE = Path(__file__).resolve().parents[1] / "assets" / "report.docx"
 ITEMS = ("铜层数", "有效网络数", "最细封装", "最快接口", "电源设计", "模拟／射频")
 RULES = "按《PCB 六项复杂度评分标准》逐板评分。每项 0 至 2 分，满分 12 分。"
+PROOF_FIELDS = {
+    "最细封装": ("part", "geometry"),
+    "最快接口": ("endpoints", "signal"),
+    "电源设计": ("stage", "output"),
+    "模拟／射频": ("path", "function"),
+}
 
 
 @dataclass(frozen=True)
 class Result:
     points: int
     grade: str = ""
+    top_items: tuple[str, ...] = ()
+
+    @property
+    def all_ones(self):
+        return self.points == 6 and self.grade == "标准档"
+
+    @property
+    def grade_detail(self):
+        return "标准档（六项各 1 分）" if self.all_ones else self.grade
 
     @property
     def label(self):
         if self.grade:
-            return f"{self.points} 分，{self.grade}"
+            return f"{self.points} 分，{self.grade_detail}"
         return f"{self.points} 分（最低）"
 
 
@@ -44,7 +59,49 @@ def require_text(record, *keys):
             raise ValueError(f"请填写 {key}")
 
 
-def evaluate(board):
+def net_score(count):
+    if type(count) is not int or count < 0:
+        raise ValueError("有效网络数须为非负整数")
+    return 2 if count >= 150 else int(count >= 51)
+
+
+def check_evidence(label, item):
+    """Check the submitted facts for consistency. The reviewer verifies the board."""
+    score = item["score"]
+    fields = ("basis", *PROOF_FIELDS.get(label, ()))
+    if item.get("need") or any(
+        flag in str(item.get(field, ""))
+        for field in fields for flag in ("待核", "待确认", "待验证")
+    ):
+        raise ValueError("计分条件仍有缺口时填写 null。其他工程疑点写入 quality")
+    count = item.get("count")
+    if label == "铜层数":
+        if type(count) is not int or (count not in (2, 4) and count < 6):
+            raise ValueError("请填写标准覆盖的物理铜层数 count（2、4 或至少 6）")
+        expected = 2 if count >= 6 else int(count == 4)
+    elif label == "有效网络数":
+        if isinstance(count, list) and len(count) == 2:
+            low, high = count
+            expected = net_score(low)
+            ceiling = 2 if high is None else net_score(high)
+            if high is not None and high < low:
+                raise ValueError("有效网络数上限小于下限")
+            if expected != ceiling:
+                raise ValueError("有效网络数范围跨档，请复查端点或将 score 设为 null")
+        else:
+            expected = net_score(count)
+    else:
+        if score > 0:
+            first, second = PROOF_FIELDS[label]
+            require_text(item, first, second)
+            if item[first].strip() == item[second].strip():
+                raise ValueError(f"请分别填写 {first} 和 {second}")
+        return
+    if score != expected:
+        raise ValueError(f"按 count={count} 应得 {expected} 分，填报了 {score} 分")
+
+
+def evaluate(board, *, strict=False):
     require_text(board, "id", "name", "scope", "files", "nets", "source", "quality")
     items = board["items"]
     for alias in ("模拟 / 射频", "模拟/射频"):
@@ -63,6 +120,11 @@ def evaluate(board):
             require_text(item, "need")
         elif type(score) is not int or score not in (0, 1, 2):
             raise ValueError(f"{label} 仅接受整数 0、1、2 或 null")
+        elif strict:
+            try:
+                check_evidence(label, item)
+            except ValueError as exc:
+                raise ValueError(f"{board['id']} {label}：{exc}") from exc
         scores.append(score)
     known = [s for s in scores if s is not None]
     total = sum(known)
@@ -74,7 +136,7 @@ def evaluate(board):
         grade = "标准档"
     else:
         grade = "复杂档"
-    return Result(total, grade)
+    return Result(total, grade, tuple(k for k in ITEMS if items[k]["score"] == 2))
 
 
 def insert_table(doc, prototype, rows):
@@ -145,7 +207,8 @@ def summary(doc, prototype, batch, day, boards, results):
             rows.append([label, *[score_text(b["items"][label]) for b in group]])
         rows.append(["最低分", *[r.points if not r.grade else "" for r in group_results]])
         rows.append(["正式总分", *[r.points if r.grade else "" for r in group_results]])
-        rows.append(["档位", *[r.grade for r in group_results]])
+        rows.append(["档位", *["标准档\n六项各 1 分" if r.all_ones else r.grade
+                              for r in group_results]])
         matrix = insert_table(doc, prototype, rows)
         if all(r.grade for r in group_results):
             matrix._tbl.remove(matrix.rows[7]._tr)
@@ -203,6 +266,24 @@ def add_figures(doc, board, folder):
         caption.add_run(f"图 {i}　{figure['caption']}").font.size = Pt(10)
 
 
+def evidence_text(name, item):
+    basis = item["basis"]
+    if item["score"] is None:
+        return basis + " " + item["need"]
+    if name in PROOF_FIELDS and item["score"] > 0:
+        first, second = PROOF_FIELDS[name]
+        if item.get(first) and item.get(second):
+            return f"{item[first]}，{item[second]}。{basis}"
+    if name in ITEMS[:2] and "count" in item:
+        count = item["count"]
+        if isinstance(count, list):
+            low, high = count
+            count = f"至少 {low}" if high is None else f"{low}～{high}"
+        unit = "层铜" if name == "铜层数" else "个有效网络"
+        return f"{count} {unit}。{basis}"
+    return basis
+
+
 def detail(doc, prototype, board, result, day, folder, board_number):
     heading = title(doc, f"{board['id']} PCB 难度评分报告", day, bool(board_number))
     if board_number:
@@ -221,20 +302,22 @@ def detail(doc, prototype, board, result, day, folder, board_number):
     confirmed = []
     for name in ITEMS:
         item = board["items"][name]
-        fact = item["basis"]
-        if item["score"] is None:
-            fact += " " + item["need"]
-        else:
+        if item["score"] is not None:
             confirmed.append(name)
-        rows.append([name, score_text(item), fact])
+        rows.append([name, score_text(item), evidence_text(name, item)])
     if result.grade:
-        rows.append(["合计", result.points, f"{result.points} / 12，{result.grade}。"])
+        reason = f"{result.points} / 12，{result.grade_detail}。"
+        if result.top_items:
+            reason += f"{'、'.join(result.top_items)}得 2 分。"
+        rows.append(["合计", result.points, reason])
     else:
         reason = "六项均待核实。"
         if confirmed:
             reason = f"已确认{'、'.join(confirmed)}，另有 {6 - len(confirmed)} 项待核实。"
         rows.append(["最低分", result.points, reason])
     insert_table(doc, prototype, rows)
+    if board.get("review"):
+        doc.add_paragraph("复核结论　" + board["review"])
     doc.add_heading("网络统计", level=1)
     doc.add_paragraph(board["nets"])
     doc.add_paragraph("核对资料　" + board["files"])
@@ -257,13 +340,13 @@ def detail(doc, prototype, board, result, day, folder, board_number):
         doc.add_paragraph(board["note"])
 
 
-def generate(data, folder):
+def generate(data, folder, *, strict=False):
     boards = data["boards"]
     if not boards:
         raise ValueError("请先核对本批次的独立板款")
-    results = [evaluate(board) for board in boards]
+    results = [evaluate(board, strict=strict) for board in boards]
     if len({b["id"].strip() for b in boards}) != len(boards):
-        raise ValueError("板号重复，请先归并同一设计的视图和补件")
+        raise ValueError("板号重复。同款归并视图和补件，异款在编号后加板名")
     when = date.fromisoformat(data["date"])
     day = f"{when.year} 年 {when.month} 月 {when.day} 日"
     doc = Document(TEMPLATE)
@@ -286,11 +369,15 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("input", type=Path)
     parser.add_argument("output", type=Path)
+    parser.add_argument("--strict", action="store_true", help="检查计数与分值、逐项证据字段")
     args = parser.parse_args()
     if args.output.suffix.lower() != ".docx":
         parser.error("输出文件应使用 .docx 扩展名")
     data = json.loads(args.input.read_text(encoding="utf-8"))
-    content = generate(data, args.input.parent)
+    try:
+        content = generate(data, args.input.parent, strict=args.strict)
+    except ValueError as exc:
+        parser.error(str(exc))
     args.output.parent.mkdir(parents=True, exist_ok=True)
     # Publish only the finished document, and never replace a previous report.
     with NamedTemporaryFile(dir=args.output.parent) as target:
