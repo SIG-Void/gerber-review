@@ -1,4 +1,4 @@
 interface:
   display_name: "Gerber 与 PCB 审核"
-  short_description: "逐板核查公开来源、学生作品线索和制造质量，按六项标准报告最低分。"
-  default_prompt: "使用 $gerber-review 审核这批板卡，逐款说明来源、质量、网络数和复杂度。"
+  short_description: "逐板查源、检查制造资料并按六项标准评分，生成含板图的 Word 审核报告。"
+  default_prompt: "使用 $gerber-review 审核这批板卡，生成一份含评分汇总、逐板依据和可用板图的 Word 报告。"
